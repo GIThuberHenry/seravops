@@ -1,3 +1,4 @@
+import hmac
 import ipaddress
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -107,3 +108,20 @@ async def require_admin(user: Annotated[User, Depends(require_auth)]) -> User:
     if user.role != UserRole.ADMIN:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
     return user
+
+
+async def require_internal_secret(request: Request) -> None:
+    """Validate X-Internal-Secret header for service-to-service API requests (e.g. ss-revel)."""
+    settings = get_settings()
+    expected = settings.internal_api_secret.strip()
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Internal API secret is not configured on server",
+        )
+    provided = request.headers.get("X-Internal-Secret", "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-Internal-Secret header",
+        )

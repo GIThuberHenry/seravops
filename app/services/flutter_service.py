@@ -6,6 +6,7 @@ import re
 import shlex
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from app.models import (
     Service,
     StepKind,
     User,
+    UserRole,
 )
 from app.services import ssh_service
 
@@ -181,13 +183,70 @@ async def get_or_create_flutter_recipe(db: AsyncSession) -> Recipe:
     )  # type: ignore[return-value]
 
 
-async def create_flutter_execution(db: AsyncSession, user: User) -> RecipeExecution:
+async def get_or_create_system_trigger_user(db: AsyncSession) -> User:
+    """Resolve an admin/service user to associate with internal API-triggered executions."""
+    user = await db.scalar(
+        select(User).where(User.role == UserRole.ADMIN).order_by(User.id.asc()).limit(1)
+    )
+    if user:
+        return user
+    user = await db.scalar(select(User).order_by(User.id.asc()).limit(1))
+    if user:
+        return user
+    service_user = User(
+        username="seravops-internal",
+        email="internal@seravops.local",
+        role=UserRole.ADMIN,
+        password_hash=None,
+    )
+    db.add(service_user)
+    await db.commit()
+    await db.refresh(service_user)
+    return service_user
+
+
+async def create_flutter_execution(
+    db: AsyncSession,
+    user: User,
+    initial_meta_message: str | None = None,
+) -> RecipeExecution:
     recipe = await get_or_create_flutter_recipe(db)
     execution = RecipeExecution(recipe_id=recipe.id, triggered_by_id=user.id)
     db.add(execution)
+    await db.flush()
+    if initial_meta_message:
+        step_id = recipe.steps[0].id if recipe.steps else None
+        db.add(
+            ExecutionLog(
+                execution_id=execution.id,
+                step_id=step_id,
+                stream=LogStream.SYSTEM,
+                message=initial_meta_message,
+            )
+        )
     await db.commit()
     await db.refresh(execution)
     return execution
+
+
+def format_trigger_meta_message(
+    client: str,
+    platform: str,
+    action: str,
+    track: str,
+    bump_version: bool,
+    source: str = "",
+    triggered_by: str = "",
+) -> str:
+    msg = (
+        f"Triggering Flutter CI/CD: client='{client}', platform='{platform}', "
+        f"action='{action}', track='{track}', bump_version={bump_version}"
+    )
+    if source:
+        msg += f", source='{source}'"
+    if triggered_by:
+        msg += f", triggered_by='{triggered_by}'"
+    return msg
 
 
 def _extract_meta_from_logs(logs: list[ExecutionLog]) -> dict[str, Any]:
@@ -198,12 +257,16 @@ def _extract_meta_from_logs(logs: list[ExecutionLog]) -> dict[str, Any]:
             act_m = re.search(r"action='([^']+)'", log.message)
             trk_m = re.search(r"track='([^']+)'", log.message)
             bmp_m = re.search(r"bump_version=(True|False)", log.message)
+            src_m = re.search(r"source='([^']+)'", log.message)
+            by_m = re.search(r"triggered_by='([^']+)'", log.message)
             return {
                 "client": client_m.group(1) if client_m else "",
                 "platform": plat_m.group(1) if plat_m else "",
                 "action": act_m.group(1) if act_m else "",
                 "track": trk_m.group(1) if trk_m else "",
                 "bump_version": bmp_m.group(1) == "True" if bmp_m else False,
+                "source": src_m.group(1) if src_m else "",
+                "triggered_by": by_m.group(1) if by_m else "",
             }
     return {}
 
@@ -377,7 +440,7 @@ def build_pipeline_view(execution: RecipeExecution) -> dict[str, Any]:
         current_step_title = "Pipeline Completed Successfully"
         summary_message = (
             f"Published v{version_name} ({version_code}) to "
-            f"{'Apple TestFlight' if platform == 'ios' else f'Google Play ({track})'}"
+            f"{('Apple App Store Review' if track == 'production' else 'Apple TestFlight') if platform == 'ios' else f'Google Play ({track})'}"
             if action == "build_and_publish"
             else f"Release build v{version_name} ({version_code}) completed"
         )
@@ -409,6 +472,8 @@ def build_pipeline_view(execution: RecipeExecution) -> dict[str, Any]:
         "action": action,
         "track": track,
         "bump_version": bump_version,
+        "source": str(meta.get("source") or ""),
+        "triggered_by": str(meta.get("triggered_by") or ""),
         "app_id": app_id,
         "version_name": version_name,
         "version_code": version_code,
@@ -485,6 +550,98 @@ def load_static_catalog() -> list[dict[str, Any]]:
         }
         for c in FLUTTER_CLIENTS
     ]
+
+
+def resolve_catalog_entry(
+    *,
+    company_id: int | None = None,
+    company_slug: str = "",
+    client: str = "",
+    identifier: str = "",
+) -> dict[str, Any] | None:
+    """Resolve a client entry in flutter_catalog.json by folder name, company_id, or company_slug."""
+    catalog = load_static_catalog()
+
+    clean_client = client.strip()
+    clean_slug = company_slug.strip().lower()
+    clean_ident = identifier.strip()
+
+    if clean_ident:
+        if not clean_client:
+            for item in catalog:
+                if item.get("folder") == clean_ident:
+                    return item
+        if company_id is None and clean_ident.isdigit():
+            company_id = int(clean_ident)
+        if not clean_slug:
+            clean_slug = clean_ident.lower()
+
+    if clean_client:
+        for item in catalog:
+            if item.get("folder") == clean_client:
+                return item
+        for item in catalog:
+            if str(item.get("folder") or "").lower() == clean_client.lower():
+                return item
+
+    if company_id is not None:
+        for item in catalog:
+            if item.get("company_id") == company_id:
+                return item
+
+    if clean_slug:
+        for item in catalog:
+            if str(item.get("company_slug") or "").strip().lower() == clean_slug:
+                return item
+
+    return None
+
+
+def platforms_overlap(platform_a: str, platform_b: str) -> bool:
+    a = platform_a.strip().lower()
+    b = platform_b.strip().lower()
+    if not a or not b:
+        return True
+    if a == "both" or b == "both":
+        return True
+    return a == b
+
+
+async def find_active_execution_for_client(
+    db: AsyncSession,
+    recipe_id: int,
+    client: str,
+    platform: str = "both",
+) -> dict[str, Any] | None:
+    """Return the most recent pending/running execution matching client + overlapping platform, if any."""
+    active_rows = list(
+        await db.scalars(
+            select(RecipeExecution)
+            .where(
+                RecipeExecution.recipe_id == recipe_id,
+                RecipeExecution.status.in_([ExecutionStatus.PENDING, ExecutionStatus.RUNNING]),
+            )
+            .options(selectinload(RecipeExecution.logs))
+            .order_by(RecipeExecution.id.desc())
+            .limit(20)
+        )
+    )
+    for ex in active_rows:
+        meta = _extract_meta_from_logs(ex.logs)
+        if str(meta.get("client") or "").strip() != client:
+            continue
+        if platforms_overlap(str(meta.get("platform") or ""), platform):
+            return {
+                "execution_id": ex.id,
+                "status": ex.status.value,
+                "client": meta.get("client", ""),
+                "platform": meta.get("platform", ""),
+                "action": meta.get("action", ""),
+                "track": meta.get("track", ""),
+                "started_at": ex.started_at.isoformat() if ex.started_at else None,
+                "created_at": ex.created_at.isoformat() if ex.created_at else None,
+            }
+    return None
 
 
 def build_enriched_catalog(executions: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -976,6 +1133,9 @@ async def run_flutter_trigger(
     bump_version: bool,
     version_name: str,
     session_factory: SessionFactory = async_session_factory,
+    source: str = "",
+    triggered_by: str = "",
+    skip_initial_meta_log: bool = False,
 ) -> None:
     settings = get_settings()
     await _set_status(session_factory, execution_id, ExecutionStatus.RUNNING)
@@ -1006,14 +1166,22 @@ async def run_flutter_trigger(
         "callback_token": callback_token,
     }
 
-    await _append_log(
-        session_factory,
-        execution_id,
-        step_id,
-        LogStream.SYSTEM,
-        f"Triggering Flutter CI/CD: client='{client}', platform='{platform}', "
-        f"action='{action}', track='{track}', bump_version={bump_version}",
-    )
+    if not skip_initial_meta_log:
+        await _append_log(
+            session_factory,
+            execution_id,
+            step_id,
+            LogStream.SYSTEM,
+            format_trigger_meta_message(
+                client=client,
+                platform=platform,
+                action=action,
+                track=track,
+                bump_version=bump_version,
+                source=source,
+                triggered_by=triggered_by,
+            ),
+        )
 
     try:
         # Trigger via SSH git tag push on server_2 (carries callback_url & callback_token)
